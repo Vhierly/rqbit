@@ -189,6 +189,13 @@ pub enum AddIncomingPeerResult {
     ConcurrencyLimitReached,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExternalPieceCommit {
+    Committed,
+    ChecksumMismatch,
+    Stale,
+}
+
 pub struct TorrentStateLive {
     peers: PeerStates,
     pub(crate) shared: Arc<ManagedTorrentShared>,
@@ -755,11 +762,23 @@ impl TorrentStateLive {
     }
 
     pub fn reserve_external_piece(&self) -> Option<ValidPieceIndex> {
+        self.reserve_external_piece_where(|_| true)
+    }
+
+    pub fn reserve_external_piece_where(
+        &self,
+        can_use: impl FnMut(ValidPieceIndex) -> bool,
+    ) -> Option<ValidPieceIndex> {
         let mut g = self.lock_write("reserve_external_piece");
         let order = self.piece_order();
         let file_priorities = g.file_priorities.clone();
         let pieces = g.get_pieces_mut().ok()?;
-        pieces.reserve_external_piece(&file_priorities, &self.metadata.file_infos, order)
+        pieces.reserve_external_piece_where(
+            &file_priorities,
+            &self.metadata.file_infos,
+            order,
+            can_use,
+        )
     }
 
     pub fn release_external_piece(&self, piece: ValidPieceIndex) {
@@ -769,12 +788,36 @@ impl TorrentStateLive {
         }
     }
 
+    pub async fn acquire_download_budget(&self, mut bytes: u64) {
+        while bytes > 0 {
+            let sess = self.shared.session.upgrade();
+            let min_bps = [
+                self.ratelimits.get_download_bps(),
+                sess.as_ref().and_then(|s| s.ratelimits.get_download_bps()),
+            ]
+            .into_iter()
+            .flatten()
+            .map(|n| n.get())
+            .min();
+            let max_step = u64::from(min_bps.unwrap_or(u32::MAX)).clamp(1, 4096);
+            let step = bytes.min(max_step) as u32;
+            let Some(n) = NonZeroU32::new(step) else {
+                break;
+            };
+            let _ = self.ratelimits.prepare_for_download(n).await;
+            if let Some(s) = sess {
+                let _ = s.ratelimits.prepare_for_download(n).await;
+            }
+            bytes -= u64::from(step);
+        }
+    }
+
     pub async fn commit_external_piece(
         &self,
         piece: ValidPieceIndex,
         data: &[u8],
         elapsed: Duration,
-    ) -> anyhow::Result<bool> {
+    ) -> anyhow::Result<ExternalPieceCommit> {
         let expected_len = self.lengths.piece_length(piece) as usize;
         if data.len() != expected_len {
             anyhow::bail!(
@@ -796,22 +839,41 @@ impl TorrentStateLive {
                 != Some(true)
             {
                 self.release_external_piece(piece);
-                return Ok(false);
+                return Ok(ExternalPieceCommit::ChecksumMismatch);
             }
         }
         if self.cancellation_token.is_cancelled() {
-            return Ok(false);
+            return Ok(ExternalPieceCommit::Stale);
         }
         let piece_len = expected_len as u64;
         self.shared
             .spawner
             .block_in_place_with_semaphore(|| {
-                if self.cancellation_token.is_cancelled() {
-                    return Ok(false);
-                }
-                if let Err(e) = self.file_ops().write_piece(piece, data) {
+                let ppl_guard = {
+                    let g = self.lock_read("commit_external_piece_check");
                     if self.cancellation_token.is_cancelled() {
-                        return Ok(false);
+                        return Ok(ExternalPieceCommit::Stale);
+                    }
+                    let Ok(pieces) = g.get_pieces() else {
+                        return Ok(ExternalPieceCommit::Stale);
+                    };
+                    let still_external = pieces.is_external(piece);
+                    let still_selected = pieces.chunks().get_selected_pieces()[piece.get_usize()];
+                    if !still_external || !still_selected {
+                        drop(g);
+                        if still_external {
+                            self.release_external_piece(piece);
+                        }
+                        return Ok(ExternalPieceCommit::Stale);
+                    }
+                    self.per_piece_locks
+                        .get(piece.get_usize())
+                        .map(|l| l.read())
+                };
+                if let Err(e) = self.file_ops().write_piece(piece, data) {
+                    drop(ppl_guard);
+                    if self.cancellation_token.is_cancelled() {
+                        return Ok(ExternalPieceCommit::Stale);
                     }
                     self.release_external_piece(piece);
                     return Err(e);
@@ -819,7 +881,7 @@ impl TorrentStateLive {
                 let newly_marked = {
                     let mut g = self.lock_write("commit_external_piece");
                     let Ok(pieces) = g.get_pieces_mut() else {
-                        return Ok(false);
+                        return Ok(ExternalPieceCommit::Stale);
                     };
                     if pieces.finish_external_piece(piece, &self.metadata.file_infos) {
                         self.stats
@@ -830,6 +892,7 @@ impl TorrentStateLive {
                         false
                     }
                 };
+                drop(ppl_guard);
                 if newly_marked {
                     self.stats
                         .downloaded_and_checked_bytes
@@ -843,13 +906,15 @@ impl TorrentStateLive {
                         .fetch_add(elapsed.as_millis() as u64, Ordering::Relaxed);
                     if let Err(e) = self.on_piece_completed(piece) {
                         if self.cancellation_token.is_cancelled() {
-                            return Ok(false);
+                            return Ok(ExternalPieceCommit::Stale);
                         }
                         return Err(e);
                     }
                     self.transmit_haves(piece);
+                    Ok(ExternalPieceCommit::Committed)
+                } else {
+                    Ok(ExternalPieceCommit::Stale)
                 }
-                Ok(newly_marked)
             })
             .await
     }

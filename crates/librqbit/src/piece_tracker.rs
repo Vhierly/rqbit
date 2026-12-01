@@ -161,6 +161,8 @@ impl PieceTracker {
         for piece in &mut req.priority_pieces {
             if !self.chunks.is_piece_have(piece)
                 && !self.inflight.contains_key(&piece)
+                && !self.external.contains(&piece)
+                && !self.checking.contains(&piece)
                 && (req.peer_has_piece)(piece)
             {
                 return self.reserve_piece(piece, req.peer);
@@ -369,12 +371,19 @@ impl PieceTracker {
 
     // === EXTERNAL PIECE INGESTION (WEB SEEDS) ===
 
-    /// Reserve the next queued piece for an external downloader (e.g. an HTTP web seed).
-    pub fn reserve_external_piece(
+    /// Whether `piece` is currently reserved by an external downloader.
+    pub fn is_external(&self, piece: ValidPieceIndex) -> bool {
+        self.external.contains(&piece)
+    }
+
+    /// Reserve the next queued piece for an external downloader (e.g. an HTTP web seed),
+    /// subject to `can_use`.
+    pub fn reserve_external_piece_where(
         &mut self,
         file_priorities: &FilePriorities,
         file_infos: &FileInfos,
         order: crate::PieceOrder,
+        mut can_use: impl FnMut(ValidPieceIndex) -> bool,
     ) -> Option<ValidPieceIndex> {
         let first_and_last_first = match order {
             crate::PieceOrder::InOrder {
@@ -385,7 +394,12 @@ impl PieceTracker {
         let piece = self
             .chunks
             .iter_queued_pieces(file_priorities, file_infos, first_and_last_first)
-            .find(|p| !self.external.contains(p) && !self.inflight.contains_key(p))?;
+            .find(|p| {
+                !self.external.contains(p)
+                    && !self.inflight.contains_key(p)
+                    && !self.checking.contains(p)
+                    && can_use(*p)
+            })?;
         self.chunks.reserve_needed_piece(piece);
         self.external.insert(piece);
         Some(piece)
@@ -405,7 +419,9 @@ impl PieceTracker {
         piece: ValidPieceIndex,
         file_infos: &FileInfos,
     ) -> bool {
-        self.external.remove(&piece);
+        if !self.external.remove(&piece) {
+            return false;
+        }
         if self.chunks.is_piece_have(piece) {
             self.chunks.reserve_needed_piece(piece);
             return false;
@@ -1177,18 +1193,24 @@ mod tests {
         let file_priorities = make_default_file_priorities(&file_infos);
 
         let p0 = tracker
-            .reserve_external_piece(&file_priorities, &file_infos, crate::PieceOrder::default())
+            .reserve_external_piece_where(
+                &file_priorities,
+                &file_infos,
+                crate::PieceOrder::default(),
+                |_| true,
+            )
             .expect("piece 0");
         assert_eq!(p0.get(), 0);
 
-        // Updating file selection keeps externally reserved pieces unqueued for peers.
+        // Updating file selection keeps externally reserved pieces unqueued for peers,
+        // including when requested as a streaming priority piece.
         tracker
             .update_only_files(&file_infos, &HashSet::from_iter([0]))
             .unwrap();
         let next = tracker.acquire_piece(AcquireRequest {
             peer: peer(1),
             peer_avg_time: None,
-            priority_pieces: std::iter::empty(),
+            priority_pieces: std::iter::once(p0),
             file_priorities: &file_priorities,
             file_infos: &file_infos,
             peer_has_piece: |_| true,
@@ -1206,12 +1228,13 @@ mod tests {
         // Releasing puts piece 0 back so it can be reserved again.
         tracker.release_external_piece(p0);
         let p0_again = tracker
-            .reserve_external_piece(
+            .reserve_external_piece_where(
                 &file_priorities,
                 &file_infos,
                 crate::PieceOrder::InOrder {
                     first_and_last_first: false,
                 },
+                |_| true,
             )
             .expect("piece 0 again");
         assert_eq!(p0_again, p0);
@@ -1221,12 +1244,22 @@ mod tests {
 
         // Reserve piece 1 and simulate pause via into_chunks: it must be requeued.
         let p1 = tracker
-            .reserve_external_piece(&file_priorities, &file_infos, crate::PieceOrder::default())
+            .reserve_external_piece_where(
+                &file_priorities,
+                &file_infos,
+                crate::PieceOrder::default(),
+                |_| true,
+            )
             .expect("piece 1");
         let chunks_after_pause = tracker.into_chunks();
         let mut resumed = PieceTracker::new(chunks_after_pause);
         let p1_after_resume = resumed
-            .reserve_external_piece(&file_priorities, &file_infos, crate::PieceOrder::default())
+            .reserve_external_piece_where(
+                &file_priorities,
+                &file_infos,
+                crate::PieceOrder::default(),
+                |_| true,
+            )
             .expect("piece 1 requeued on pause");
         assert_eq!(p1_after_resume, p1);
     }

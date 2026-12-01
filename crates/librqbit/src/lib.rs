@@ -102,8 +102,8 @@ pub use session::{
 };
 pub use stream_connect::ConnectionOptions;
 pub use torrent_state::{
-    ManagedTorrent, ManagedTorrentShared, ManagedTorrentState, TorrentMetadata, TorrentStateLive,
-    TorrentStats, TorrentStatsState,
+    ExternalPieceCommit, ManagedTorrent, ManagedTorrentShared, ManagedTorrentState,
+    TorrentMetadata, TorrentStateLive, TorrentStats, TorrentStatsState,
 };
 pub use tracker_comms::UdpTrackerAddrFilter;
 pub use type_aliases::FileInfos;
