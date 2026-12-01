@@ -96,7 +96,7 @@ use crate::{
     session_stats::SessionStats,
     stream_connect::ConnectionKind,
     torrent_state::{peer::Peer, utils::atomic_inc},
-    type_aliases::{BF, FilePriorities, FileStorage, PeerHandle},
+    type_aliases::{BF, FileInfos, FilePriorities, FileStorage, PeerHandle},
 };
 
 use self::{
@@ -730,8 +730,128 @@ impl TorrentStateLive {
     pub fn peer_id(&self) -> Id20 {
         self.shared.peer_id
     }
+    pub fn file_infos(&self) -> &FileInfos {
+        &self.metadata.file_infos
+    }
+    pub fn lengths(&self) -> &Lengths {
+        &self.lengths
+    }
+    pub fn piece_order(&self) -> crate::PieceOrder {
+        *self.shared.piece_order.read()
+    }
+    pub fn cancellation_token(&self) -> CancellationToken {
+        self.cancellation_token.clone()
+    }
     pub(crate) fn file_ops(&self) -> FileOps<'_> {
         FileOps::new(&self.metadata.info, &*self.files, &self.metadata.file_infos)
+    }
+
+    pub fn record_external_fetched(&self, bytes: u64) {
+        self.stats.fetched_bytes.fetch_add(bytes, Ordering::Relaxed);
+        self.session_stats
+            .counters
+            .fetched_bytes
+            .fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    pub fn reserve_external_piece(&self) -> Option<ValidPieceIndex> {
+        let mut g = self.lock_write("reserve_external_piece");
+        let order = self.piece_order();
+        let file_priorities = g.file_priorities.clone();
+        let pieces = g.get_pieces_mut().ok()?;
+        pieces.reserve_external_piece(&file_priorities, &self.metadata.file_infos, order)
+    }
+
+    pub fn release_external_piece(&self, piece: ValidPieceIndex) {
+        if let Ok(pieces) = self.lock_write("release_external_piece").get_pieces_mut() {
+            pieces.release_external_piece(piece);
+            self.new_pieces_notify.notify_waiters();
+        }
+    }
+
+    pub async fn commit_external_piece(
+        &self,
+        piece: ValidPieceIndex,
+        data: &[u8],
+        elapsed: Duration,
+    ) -> anyhow::Result<bool> {
+        let expected_len = self.lengths.piece_length(piece) as usize;
+        if data.len() != expected_len {
+            anyhow::bail!(
+                "external piece {} length mismatch: got {}, expected {}",
+                piece,
+                data.len(),
+                expected_len
+            );
+        }
+        {
+            use sha1w::{ISha1, Sha1};
+            let mut digest = Sha1::new();
+            digest.update(data);
+            if self
+                .metadata
+                .info
+                .info()
+                .compare_hash(piece.get(), digest.finish())
+                != Some(true)
+            {
+                self.release_external_piece(piece);
+                return Ok(false);
+            }
+        }
+        if self.cancellation_token.is_cancelled() {
+            return Ok(false);
+        }
+        let piece_len = expected_len as u64;
+        self.shared
+            .spawner
+            .block_in_place_with_semaphore(|| {
+                if self.cancellation_token.is_cancelled() {
+                    return Ok(false);
+                }
+                if let Err(e) = self.file_ops().write_piece(piece, data) {
+                    if self.cancellation_token.is_cancelled() {
+                        return Ok(false);
+                    }
+                    self.release_external_piece(piece);
+                    return Err(e);
+                }
+                let newly_marked = {
+                    let mut g = self.lock_write("commit_external_piece");
+                    let Ok(pieces) = g.get_pieces_mut() else {
+                        return Ok(false);
+                    };
+                    if pieces.finish_external_piece(piece, &self.metadata.file_infos) {
+                        self.stats
+                            .have_bytes
+                            .fetch_add(piece_len, Ordering::Relaxed);
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if newly_marked {
+                    self.stats
+                        .downloaded_and_checked_bytes
+                        .fetch_add(piece_len, Ordering::Release);
+                    self.stats
+                        .downloaded_and_checked_pieces
+                        .fetch_add(1, Ordering::Release);
+                    #[allow(clippy::cast_possible_truncation)]
+                    self.stats
+                        .total_piece_download_ms
+                        .fetch_add(elapsed.as_millis() as u64, Ordering::Relaxed);
+                    if let Err(e) = self.on_piece_completed(piece) {
+                        if self.cancellation_token.is_cancelled() {
+                            return Ok(false);
+                        }
+                        return Err(e);
+                    }
+                    self.transmit_haves(piece);
+                }
+                Ok(newly_marked)
+            })
+            .await
     }
 
     pub(crate) fn lock_read(
@@ -894,7 +1014,7 @@ impl TorrentStateLive {
     }
 
     // If we have all selected pieces but not necessarily all pieces.
-    pub(crate) fn is_finished(&self) -> bool {
+    pub fn is_finished(&self) -> bool {
         self.get_hns().map(|h| h.finished()).unwrap_or_default()
     }
 

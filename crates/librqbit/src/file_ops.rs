@@ -378,4 +378,42 @@ impl<'a> FileOps<'a> {
 
         Ok(())
     }
+
+    pub fn write_piece(&self, piece_index: ValidPieceIndex, mut data: &[u8]) -> anyhow::Result<()> {
+        let mut absolute_offset = self.torrent.lengths().piece_offset(piece_index);
+
+        for (file_idx, file_info) in self.file_infos.iter().enumerate() {
+            let file_len = file_info.len;
+            if absolute_offset >= file_len {
+                absolute_offset -= file_len;
+                continue;
+            }
+
+            let remaining_len = file_len - absolute_offset;
+            let to_write = std::cmp::min(data.len() as u64, remaining_len).try_into()?;
+
+            trace!(
+                "piece={}, file={}, writing {} bytes at {} (external)",
+                piece_index, file_idx, to_write, absolute_offset
+            );
+            if !file_info.attrs.padding {
+                self.files
+                    .pwrite_all(file_idx, absolute_offset, &data[..to_write])
+                    .with_context(|| {
+                        format!(
+                            "error writing to file {file_idx} (\"{:?}\")",
+                            file_info.relative_filename
+                        )
+                    })?;
+            }
+            data = &data[to_write..];
+            if data.is_empty() {
+                break;
+            }
+
+            absolute_offset = 0;
+        }
+
+        Ok(())
+    }
 }
